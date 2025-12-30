@@ -44,6 +44,73 @@ def _creation_order(obj):
         return obj._creation_order
 
 
+def empty(val):
+    """
+    Return ``None`` for empty stripped strings, empty iterables, schema empty
+    """
+    from collections.abc import Sized
+    if isinstance(val, str):
+        val = val.strip()
+    # TODO: use more specific Collection ABC once depending on Python >= 3.6
+    if isinstance(val, Sized):
+        val = val if len(val) > 0 else None
+    return val
+
+
+def col_missing(col):
+    if col.default or col.server_default or col.primary_key or col.nullable:
+        ret = colander.drop
+    else:
+        ret = colander.required
+    return ret
+
+
+@colander.deferred
+def deferred_obj_missing(node, kw):
+    model = kw.get('model')
+    # pk = model.__mapper__.primary_key
+    obj = kw.get('obj')
+    data = kw['data']
+    if node.name not in data:
+        if obj is not None:
+            col = getattr(model, node.name, None)
+            # ret = col_missing(node, pk, col) if col else colander.drop
+            ret = col_missing(col) if col else colander.drop
+            return getattr(obj, node.name, ret)
+        if hasattr(model, node.name):
+            col = getattr(model, node.name)
+            # return col_missing(node, pk, col)
+            return col_missing(col)
+        assert False, 'Falling through ... ' + node.name
+
+    val = empty(data[node.name])
+    col = getattr(model, node.name, None)
+
+    if val is None and col is not None and not col.nullable:
+        return colander.required
+
+    return val
+
+
+class EmptyToDefault(colander.SchemaType):
+    """
+    Colander SchemaType wrapper that deserializes empty values as ``default``.
+    """
+    def __init__(self, typ, default=None):
+        self.typ = typ
+        self.default = default
+
+    def serialize(self, node, appstruct):
+        if appstruct is None or appstruct is colander.null:
+            return colander.null
+        return self.typ.serialize(node, appstruct)
+
+    def deserialize(self, node, cstruct):
+        if cstruct == '' or cstruct is None:
+            return self.default
+        return self.typ.deserialize(node, cstruct)
+
+
 class SQLAlchemySchemaNode(colander.SchemaNode):
     """ Build a Colander Schema based on the SQLAlchemy mapped class.
     """
@@ -52,7 +119,8 @@ class SQLAlchemySchemaNode(colander.SchemaNode):
     ca_class_key = '__colanderalchemy_config__'
 
     def __init__(self, class_, includes=None,
-                 excludes=None, overrides=None, unknown='ignore', **kw):
+                 excludes=None, overrides=None, unknown='ignore',
+                 from_rel=False, **kw):
         """ Initialise the given mapped schema according to options provided.
 
         Arguments/Keywords
@@ -154,6 +222,8 @@ class SQLAlchemySchemaNode(colander.SchemaNode):
         unknown = kwargs.pop('unknown', unknown)
         parents_ = kwargs.pop('parents_', [])
 
+        skip_relationships = kwargs.pop('skip_relationships', True)
+
         # The default type of this SchemaNode is Mapping.
         super(SQLAlchemySchemaNode, self).__init__(Mapping(unknown), **kwargs)
         self.class_ = class_
@@ -163,6 +233,8 @@ class SQLAlchemySchemaNode(colander.SchemaNode):
         self.overrides = overrides or declarative_overrides
         self.unknown = unknown
         self.declarative_overrides = {}
+        self.skip_relationships = skip_relationships
+        self.from_rel = from_rel
         self.kwargs = kwargs or {}
         self.add_nodes(self.includes, self.excludes, self.overrides)
 
@@ -191,6 +263,8 @@ class SQLAlchemySchemaNode(colander.SchemaNode):
                     name_overrides_copy
                 )
             elif isinstance(prop, RelationshipProperty):
+                if self.skip_relationships:
+                    continue
                 if prop.mapper.class_ in self.parents_ and name not in includes:
                     continue
                 node = self.get_schema_from_relationship(
@@ -233,7 +307,14 @@ class SQLAlchemySchemaNode(colander.SchemaNode):
         # The name of the SchemaNode is the ColumnProperty key.
         name = prop.key
         kwargs = dict(name=name)
+
         column = prop.columns[0]
+
+        # if 'missing' in self.kwargs:
+        #     kwargs['missing'] = self.kwargs['missing']
+        if 'default' in self.kwargs:
+            kwargs['default'] = self.kwargs['default']
+
         typedecorator_overrides = getattr(column.type,
                                           self.ca_class_key, {}).copy()
         declarative_overrides = column.info.get(self.sqla_info_key, {}).copy()
@@ -299,7 +380,13 @@ class SQLAlchemySchemaNode(colander.SchemaNode):
                       name, type_)
 
         elif isinstance(column_type, Boolean):
-            type_ = colander.Boolean()
+            default = column.default
+            if isinstance(default, ColumnDefault) and default.is_scalar:
+                type_ = EmptyToDefault(colander.Boolean(), default.arg)
+            elif column.nullable:
+                type_ = EmptyToDefault(colander.Boolean(), None)
+            else:
+                type_ = colander.Boolean()
 
         elif isinstance(column_type, Date):
             type_ = colander.Date()
@@ -309,6 +396,8 @@ class SQLAlchemySchemaNode(colander.SchemaNode):
 
         elif isinstance(column_type, Enum):
             type_ = colander.String()
+            # XXX: how to validate .value attr not the object itself
+            #      for our DeclEnumType, perhaps not here
             kwargs["validator"] = colander.OneOf(column.type.enums)
 
         elif isinstance(column_type, Float):
@@ -319,7 +408,13 @@ class SQLAlchemySchemaNode(colander.SchemaNode):
 
         elif isinstance(column_type, String):
             type_ = colander.String()
-            kwargs["validator"] = colander.Length(0, column.type.length)
+            kwargs['preparer'] = [empty]
+            kwargs["validator"] = colander.Length(1, column.type.length)
+
+        # elif isinstance(column_type, Text):
+        #     type_ = colander.String()
+        #     kwargs['preparer'] = [empty]
+        #     # kwargs["validator"] = colander.Length(0, column.type.length)
 
         elif isinstance(column_type, Numeric):
             type_ = colander.Decimal()
@@ -352,7 +447,9 @@ class SQLAlchemySchemaNode(colander.SchemaNode):
         """
         if (isinstance(column.default, ColumnDefault)
                 and column.default.is_scalar):
+            # XXX: perhaps should be "missing" not "default"
             kwargs["default"] = column.default.arg
+            # kwargs["missing"] = column.default.arg
 
         """
         Add missing values
@@ -377,26 +474,18 @@ class SQLAlchemySchemaNode(colander.SchemaNode):
 
         autoincrement results in drop
         """
-        if isinstance(column.default, ColumnDefault):
-            if column.default.is_callable:
-                kwargs["missing"] = drop
-            elif column.default.is_clause_element:  # SQL expression
-                kwargs["missing"] = drop
-            elif column.default.is_scalar:
-                kwargs["missing"] = column.default.arg
-        elif column.nullable:
-            kwargs["missing"] = colander.null
-        elif isinstance(column.server_default, FetchedValue):
-            kwargs["missing"] = drop  # value generated by SQLA backend
-        elif (hasattr(column.table, "_autoincrement_column")
-              and id(column.table._autoincrement_column) == id(column)):
-            # this column is the autoincrement column, so we can drop
-            # it if it's missing and let the database generate it
-            kwargs["missing"] = drop
+
+        if column.nullable:
+            kwargs['required'] = False
 
         kwargs.update(typedecorator_overrides)
         kwargs.update(declarative_overrides)
         kwargs.update(overrides)
+
+        if not self.from_rel:
+            kwargs['missing'] = deferred_obj_missing
+        else:
+            kwargs['missing'] = col_missing(column)
 
         return colander.SchemaNode(type_, *children, **kwargs)
 
@@ -464,6 +553,18 @@ class SQLAlchemySchemaNode(colander.SchemaNode):
                       name)
             return None
 
+        # As an embedded schema it does not need to map the FK back to the
+        # parent. Allowing SA to fill the FK ID during flush.
+        remote_fks = []
+        for rel in prop.mapper.class_.__mapper__.relationships:
+            if ((rel.mapper.class_ == prop.parent.class_ and
+                 rel.back_populates == prop.key)):
+                # NOTE: Both sides of the relationship should have been mapped
+                #   by SA before we get here, otherwise no local_columns.
+                remote_fks.extend([
+                    l.key for l in prop.mapper.attrs[rel.key].local_columns
+                ])
+
         for key in ['name', 'typ']:
             self.check_overrides(name, key, {}, declarative_overrides,
                                  overrides)
@@ -515,7 +616,12 @@ class SQLAlchemySchemaNode(colander.SchemaNode):
             log.debug(msg, name, key)
 
         else:
-            excludes = None
+            excludes = remote_fks or None
+
+        # if not excludes:
+        #     excludes = remote_fks
+
+        # print(prop.key, 'excludes', excludes)
 
         key = 'overrides'
         imperative_rel_overrides = overrides.pop(key, None)
@@ -540,13 +646,17 @@ class SQLAlchemySchemaNode(colander.SchemaNode):
             missing = required
         else:
             # Any other join is thus optional
-            missing = []
+            missing = colander.drop
         kwargs['missing'] = missing
 
         kwargs.update(declarative_overrides)
         kwargs.update(overrides)
 
+        # kwargs['missing'] = deferred_obj_missing
+        # assert False, 'BREAK!'
+
         if children is not None:
+            # print(children)
             if prop.uselist:
                 # xToMany relationships.
                 return SchemaNode(Sequence(), *children, **kwargs)
@@ -560,6 +670,7 @@ class SQLAlchemySchemaNode(colander.SchemaNode):
                                     excludes=excludes,
                                     overrides=rel_overrides,
                                     missing=missing,
+                                    from_rel=True,
                                     parents_=self.parents_ + [self.class_])
 
         if prop.uselist:
@@ -683,7 +794,8 @@ class SQLAlchemySchemaNode(colander.SchemaNode):
             mapped class associated with this schema.
         """
         mapper = self.inspector
-        context = mapper.class_() if context is None else context
+        # context = mapper.class_() if context is None else context
+        model_kwargs = {}
         for attr in dict_:
             if mapper.has_property(attr):
                 prop = mapper.get_property(attr)
@@ -703,16 +815,30 @@ class SQLAlchemySchemaNode(colander.SchemaNode):
                          #  value to be placed on an SQLAlchemy object
                          #  so we translate it into `None`.
                          value = None
-                setattr(context, attr, value)
+                # setattr(context, attr, value)
+                model_kwargs[attr] = value
             else:
-                # Ignore attributes if they are not mapped
-                log.debug(
-                    'SQLAlchemySchemaNode.objectify: %s not found on '
-                    '%s. This property has been ignored.',
-                    attr, self
-                )
-                continue
+                value = dict_[attr]
+                if value is colander.null:
+                    # `colander.null` is never an appropriate
+                    #  value to be placed on an SQLAlchemy object
+                    #  so we translate it into `None`.
+                    value = None
+                # setattr(context, attr, value)
+                model_kwargs[attr] = value
+                # # Ignore attributes if they are not mapped
+                # log.debug(
+                #     'SQLAlchemySchemaNode.objectify: %s not found on '
+                #     '%s. This property has been ignored.',
+                #     attr, self
+                # )
+                # continue
 
+        if context is None:
+            return mapper.class_(**model_kwargs)
+        else:
+            for attr, value in model_kwargs.items():
+                setattr(context, attr, value)
         return context
 
     def clone(self):
